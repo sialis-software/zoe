@@ -1,0 +1,12 @@
+# bacon (https://dystroy.org/bacon/) config. `./dev.sh` runs the `zoe` job: rebuild and restart the app whenever
+# source or manifests change. Plain `bacon` checks the workspace; `bacon test`, `bacon clippy` work as usual.
+
+[jobs.zoe]
+command = ["cargo", "run", "-p", "zoe"]
+need_stdout = true
+allow_warnings = true
+background = false
+on_change_strategy = "kill_then_restart"
+# The same places dev.sh watched with cargo-watch.
+default_watch = false
+watch = ["crates", "Cargo.toml"]
