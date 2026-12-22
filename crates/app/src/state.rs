@@ -282,6 +282,16 @@ pub enum TabSave {
     Backlinks { passage: String },
     /// The notes that link to a note.
     NoteBacklinks { path: String },
+    /// The map of the atlas: where it is looking.
+    Map {
+        lon: f64,
+        lat: f64,
+        zoom: f64,
+        follow: bool,
+        /// Places stand out by how sure their sites are, not by how often they are named.
+        #[serde(default)]
+        by_confidence: bool,
+    },
     /// The plans: the plan (its key) and the day shown.
     Plan { plan: Option<String>, day: Option<usize> },
 }

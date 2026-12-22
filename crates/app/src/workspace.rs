@@ -216,6 +216,15 @@ impl App {
             TabSave::Blank => Some(self.new_blank()),
             // (Sessions from before the log had a tab of its own saved it as a note.)
             TabSave::Log => Some(self.new_log()),
+            TabSave::Map { lon, lat, zoom, follow, by_confidence } => {
+                let id = self.take_id();
+                let mut tab = crate::map_tab::MapTab::new(id, &self.sh);
+                tab.center = (*lon, *lat);
+                tab.zoom = *zoom;
+                tab.follow = *follow;
+                tab.emphasis = if *by_confidence { crate::map_tab::Emphasis::Confidence } else { crate::map_tab::Emphasis::Commonality };
+                Some(Tab::Map(Box::new(tab)))
+            }
             TabSave::Note { path } if path == crate::shared::READING_LOG => Some(self.new_log()),
             TabSave::Note { path } => {
                 self.sh.notes.contains_key(path).then(|| self.new_note(path.clone()))
@@ -310,6 +319,7 @@ fn save_tab(tab: &Tab) -> TabSave {
         },
         Tab::Note(t) => TabSave::Note { path: t.path.clone() },
         Tab::Log(_) => TabSave::Log,
+        Tab::Map(t) => TabSave::Map { lon: t.center.0, lat: t.center.1, zoom: t.zoom, follow: t.follow, by_confidence: t.emphasis == crate::map_tab::Emphasis::Confidence },
         Tab::Dict(t) => TabSave::Dict { module: t.module.0.clone(), key: t.key.clone() },
         Tab::Search(t) => TabSave::Search { module: t.module.0.clone(), query: t.draft.clone(), case: t.options.case, stem: t.options.stem, best: t.options.by_relevance },
         Tab::Commentary(t) => TabSave::Commentary { module: t.module.0.clone(), book: t.book.osis().to_string(), chapter: t.chapter },

@@ -69,6 +69,7 @@ pub struct LiveBackend {
     /// Plain Strong's dictionaries first: they are the public domain reference ones.
     dictionaries: Vec<Dictionary>,
     commentaries: Vec<(ModuleInfo, sword::Commentary)>,
+    atlas: Option<(PathBuf, Option<PathBuf>)>,
 }
 
 impl LiveBackend {
@@ -129,11 +130,18 @@ impl LiveBackend {
             };
             commentaries.push((info, commentary));
         }
-        LiveBackend { infos, open, dictionaries, commentaries }
+        let atlas = lib.modules().filter(|m| m.kind() == Kind::Atlas).find_map(|m| m.data_file("sqlite"));
+        let basemap = lib.modules().filter(|m| m.kind() == Kind::Basemap).find_map(|m| m.data_file("mbtiles"));
+        let atlas = atlas.map(|a| (a, basemap));
+        LiveBackend { infos, open, dictionaries, commentaries, atlas }
     }
 }
 
 impl StudyBackend for LiveBackend {
+    fn atlas_files(&self) -> Option<(PathBuf, Option<PathBuf>)> {
+        self.atlas.clone()
+    }
+
     fn modules(&self) -> Vec<ModuleInfo> {
         self.infos.clone()
     }

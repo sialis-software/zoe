@@ -129,6 +129,10 @@ pub enum Kind {
     /// would be taken for one, but the app does not read devotionals.
     Devotional,
     Commentary,
+    /// A Zoe Atlas (`ModDrv=ZoeAtlas`): places, their sites and the verses that name them, in an SQLite file.
+    Atlas,
+    /// Map tiles for the atlas (`ModDrv=ZoeBasemap`), in an MBTiles file.
+    Basemap,
     Other,
 }
 
@@ -161,8 +165,18 @@ impl Module {
             Some("zText" | "zText4" | "RawText" | "RawText4") => Kind::Bible,
             Some("zLD" | "RawLD" | "RawLD4") => Kind::Lexicon,
             Some("zCom" | "zCom4") => Kind::Commentary,
+            Some("ZoeAtlas") => Kind::Atlas,
+            Some("ZoeBasemap") => Kind::Basemap,
             _ => Kind::Other,
         }
+    }
+
+    /// The data file of an atlas or a basemap: the one file in its `DataPath` folder with this extension.
+    pub fn data_file(&self, extension: &str) -> Option<PathBuf> {
+        let rel = self.conf.get("DataPath")?.trim_start_matches("./");
+        let dir = self.root.join(rel);
+        let dir = if dir.is_dir() { dir } else { dir.parent()?.to_path_buf() };
+        std::fs::read_dir(&dir).ok()?.filter_map(Result::ok).map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == extension))
     }
 
     pub fn is_locked(&self) -> bool {

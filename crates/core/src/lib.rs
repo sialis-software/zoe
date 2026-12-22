@@ -86,6 +86,10 @@ pub trait StudyBackend {
         None
     }
     fn cross_references(&self, range: &RefRange) -> Vec<CrossRef>;
+    /// The installed atlas's data file (`ModDrv=ZoeAtlas`) and the basemap's tiles (`ModDrv=ZoeBasemap`), if there are.
+    fn atlas_files(&self) -> Option<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+        None
+    }
     /// Vault-relative paths of all notes.
     fn note_paths(&self) -> Vec<String>;
     fn note_text(&self, path: &str) -> Option<String>;

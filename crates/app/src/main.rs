@@ -26,6 +26,7 @@ mod module_manager;
 mod module_repo;
 mod link_area;
 mod log_tab;
+mod map_tab;
 mod live_editor;
 mod native;
 mod network;
@@ -113,6 +114,8 @@ enum Tab {
     Log(Box<LogTab>),
     /// The plans (reading plans), read a day at a time.
     Plan(Box<PlanTab>),
+    /// The atlas's places on a map.
+    Map(Box<map_tab::MapTab>),
 }
 
 /// A column of tabs, one of them showing.
@@ -235,6 +238,7 @@ enum Choice {
     Plans,
     /// The reading log.
     Log,
+    Map,
 }
 
 /// A chapter being looked at, and since when.
@@ -406,6 +410,7 @@ enum Message {
     Log(TabId, NoteMsg),
     Dict(TabId, DictMsg),
     Backlinks(TabId, BacklinksMsg),
+    Map(TabId, map_tab::MapMsg),
     Plan(TabId, PlanMsg),
     Commentary(TabId, CommentaryMsg),
     Search(TabId, SearchMsg),
@@ -738,6 +743,7 @@ impl App {
             Tab::Backlinks(t) => t.id,
             Tab::Plan(t) => t.id,
             Tab::Log(t) => t.id(),
+            Tab::Map(t) => t.id,
         }
     }
 
@@ -752,7 +758,7 @@ impl App {
             Tab::Bible(_) => self.last_bible = Some(id),
             Tab::Note(_) => self.last_note = Some(id),
             Tab::Dict(_) => self.last_dict = Some(id),
-            Tab::Blank(_) | Tab::Backlinks(_) | Tab::Commentary(_) | Tab::Search(_) | Tab::Plan(_) | Tab::Log(_) => {}
+            Tab::Blank(_) | Tab::Backlinks(_) | Tab::Commentary(_) | Tab::Search(_) | Tab::Plan(_) | Tab::Log(_) | Tab::Map(_) => {}
         }
         self.tabs.insert(id, tab);
         let pane = pane.min(self.panes.len() - 1);
@@ -1228,6 +1234,7 @@ impl App {
             }
             Choice::Plans => Tab::Plan(Box::new(PlanTab::new(id))),
             Choice::Log => Tab::Log(Box::new(LogTab::new(id, &mut self.sh))),
+            Choice::Map => Tab::Map(Box::new(map_tab::MapTab::new(id, &self.sh))),
             Choice::Note => Tab::Note(Box::new(NoteTab::new(id, &self.sh, self.sh.default_note(&chrono::Local::now())))),
             Choice::Commentary => {
                 let module = self.first_commentary();
@@ -1367,7 +1374,7 @@ impl App {
             Tab::Plan(t) => to(t.editor_id(), t.scroll),
             // The log grows down: it is shown at its end, where the latest is, whatever it was scrolled to.
             Tab::Log(t) => Some(snap_to(t.note.editor_id(), RelativeOffset::END)),
-            Tab::Blank(_) => None,
+            Tab::Blank(_) | Tab::Map(_) => None,
         }))
     }
 
@@ -1479,7 +1486,7 @@ impl App {
                     t.menu_open = false;
                     t.history_open = false;
                 }
-                Tab::Blank(_) | Tab::Dict(_) | Tab::Backlinks(_) | Tab::Commentary(_) | Tab::Search(_) | Tab::Plan(_) | Tab::Log(_) => {}
+                Tab::Blank(_) | Tab::Dict(_) | Tab::Backlinks(_) | Tab::Commentary(_) | Tab::Search(_) | Tab::Plan(_) | Tab::Log(_) | Tab::Map(_) => {}
             }
         }
         match message {
@@ -1758,6 +1765,28 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            Message::Map(id, msg) => {
+                // Hovering and dragging say nothing of where the person is working.
+                if !matches!(msg, map_tab::MapMsg::Hover(..) | map_tab::MapMsg::Pan(_)) {
+                    self.touch(id);
+                }
+                let request = match self.tabs.get_mut(&id) {
+                    Some(Tab::Map(tab)) => tab.update(msg),
+                    _ => None,
+                };
+                match request {
+                    Some(map_tab::Request::OpenVerse(range)) => {
+                        // The map stays: a verse goes to a Bible tab on screen, else beside the map.
+                        let dest = match Dest::from_modifiers(self.modifiers) {
+                            Dest::Here if self.reference_bible_id().is_some_and(|b| self.is_showing(b)) => Dest::Here,
+                            Dest::Here => Dest::OtherPane,
+                            d => d,
+                        };
+                        self.open_verse(id, range, dest)
+                    }
+                    None => Task::none(),
+                }
             }
             Message::Backlinks(id, msg) => {
                 self.touch(id);
@@ -2763,6 +2792,16 @@ impl App {
 
     /// Pass what one tab did on to the others that show it.
     fn settle(&mut self) {
+        // A map that follows the Bible goes to the chapter it reads.
+        let (book, chapter, _) = self.reference_place();
+        let reading = self.reference_bible_id().is_some();
+        for tab in self.tabs.values_mut() {
+            if let Tab::Map(t) = tab
+                && reading
+            {
+                t.follow_chapter(book, chapter);
+            }
+        }
         for event in std::mem::take(&mut self.sh.events) {
             match event {
                 Event::MarkRemoved { by } => {
@@ -3436,6 +3475,10 @@ impl App {
                 let id = tab.id;
                 self.with_nav_bar(id, tab.view(&self.sh).map(move |m| Message::Search(id, m)))
             }
+            Some(Tab::Map(tab)) => {
+                let id = tab.id;
+                self.with_nav_bar(id, tab.view(&self.sh).map(move |m| Message::Map(id, m)))
+            }
             Some(Tab::Backlinks(tab)) => {
                 let id = tab.id;
                 self.with_nav_bar(id, tab.view(&self.sh).map(move |m| Message::Backlinks(id, m)))
@@ -3538,6 +3581,7 @@ impl App {
                 Some(Tab::Backlinks(t)) => t.title(&self.sh),
                 Some(Tab::Plan(t)) => t.title(&self.plan_cache),
                 Some(Tab::Log(t)) => t.title(),
+                Some(Tab::Map(t)) => t.title(),
                 _ => "New tab".to_string(),
             },
             Payload::Link(spec) => spec.label(),
@@ -3722,6 +3766,7 @@ impl App {
                 kind("Dictionary", "Look up a Strong's number or a word.", Choice::Dict, has_dictionary),
                 kind("Plans", "Follow a reading plan.", Choice::Plans, true),
                 kind("Reading log", "The chapters you have read, day by day.", Choice::Log, true),
+                kind("Map", "The places of the chapter you read, on a map.", Choice::Map, self.sh.backend.atlas_files().is_some()),
             ]
             .spacing(8),
         ]
@@ -3757,6 +3802,7 @@ impl App {
                 Tab::Backlinks(t) => t.title(&self.sh),
                 Tab::Plan(t) => t.title(&self.plan_cache),
                 Tab::Log(t) => t.title(),
+                Tab::Map(t) => t.title(),
             };
             let title: String = if title.chars().count() > 24 {
                 title.chars().take(23).chain(['…']).collect()

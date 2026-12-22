@@ -217,6 +217,8 @@ fn kind_label(kind: sword::Kind) -> &'static str {
         sword::Kind::Commentary => "Commentary",
         sword::Kind::Lexicon => "Dictionary",
         sword::Kind::Devotional => "Devotional",
+        sword::Kind::Atlas => "Atlas",
+        sword::Kind::Basemap => "Basemap",
         sword::Kind::Other => "Other",
     }
 }

@@ -182,6 +182,8 @@ pub fn readability(module: &Module) -> Result<(), String> {
         Kind::Commentary => module.commentary().map(|_| ()),
         Kind::Lexicon => module.lexicon().map(|_| ()),
         Kind::Devotional => return Err(format!("{} is a daily devotional, which this app does not read", module.name())),
+        Kind::Atlas => return module.data_file("sqlite").map(|_| ()).ok_or_else(|| format!("{} has no atlas.sqlite", module.name())),
+        Kind::Basemap => return module.data_file("mbtiles").map(|_| ()).ok_or_else(|| format!("{} has no .mbtiles file", module.name())),
         Kind::Other if module.is_locked() => return Err(format!("{} is locked and needs a key", module.name())),
         Kind::Other => {
             return Err(match module.conf.get("ModDrv") {
@@ -205,6 +207,7 @@ fn category_of(conf: &Conf, kind: Kind) -> String {
             Kind::Commentary => "Commentaries",
             Kind::Lexicon => "Lexicons / Dictionaries",
             Kind::Devotional => "Daily Devotional",
+            Kind::Atlas | Kind::Basemap => "Maps",
             Kind::Other => "Other",
         }
         .to_string(),
