@@ -26,6 +26,48 @@ struct Dictionary {
     /// For a Strong's dictionary, which testament's numbers: `Some(true)` for Greek.
     strongs: Option<bool>,
     lexicon: Lexicon,
+    /// Every entry, read once when the dictionary is first searched.
+    searchable: std::sync::OnceLock<Vec<Searchable>>,
+}
+
+/// A dictionary entry as searched: the entry, and its words in lower case (definition, word and transliteration).
+struct Searchable {
+    entry: LexiconEntry,
+    words: String,
+    /// Where the definition's own words start in `words` (after the word and its transliteration).
+    definition_at: usize,
+}
+
+/// How well an entry's words answer a search, or none when one of the words wanted is missing: a word found as a
+/// whole word counts more than one found as the start of a longer word, and more again near the start of the definition
+/// (where a Strong's entry gives its sense, before its derivation).
+fn search_score(words: &str, definition_at: usize, wanted: &[String]) -> Option<u32> {
+    let mut score = 0;
+    for w in wanted {
+        let mut best = None;
+        let mut from = 0;
+        while let Some(i) = words[from..].find(w.as_str()).map(|i| i + from) {
+            from = i + w.len();
+            let starts = words[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+            if !starts {
+                continue;
+            }
+            let whole = words[from..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+            let early = i < definition_at + 120;
+            let s = 1 + u32::from(whole) * 2 + u32::from(early) * 3 + u32::from(i < definition_at) * 4;
+            best = best.max(Some(s));
+            if s >= 6 {
+                break;
+            }
+        }
+        score += best?;
+    }
+    Some(score)
+}
+
+/// The words of a search, in lower case.
+fn search_words(query: &str) -> Vec<String> {
+    query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
 /// A Strong's number as people write it (`G25`, `h0430`): its testament and number.
@@ -114,7 +156,7 @@ impl LiveBackend {
                 (Some(_), false) => 1,
                 _ => 2,
             };
-            named.push((rank, Dictionary { info, strongs, lexicon }));
+            named.push((rank, Dictionary { info, strongs, lexicon, searchable: std::sync::OnceLock::new() }));
         }
         named.sort_by_key(|(rank, _)| *rank);
         let dictionaries = named.into_iter().map(|(_, d)| d).collect();
@@ -176,6 +218,39 @@ impl StudyBackend for LiveBackend {
 
     fn dictionaries(&self) -> Vec<ModuleInfo> {
         self.dictionaries.iter().map(|d| d.info.clone()).collect()
+    }
+
+    fn search_dictionary(&self, module: &ModuleId, query: &str, limit: usize) -> Vec<LexiconEntry> {
+        let wanted = search_words(query);
+        let Some(dict) = self.dictionaries.iter().find(|d| d.info.id == *module) else { return Vec::new() };
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let all = dict.searchable.get_or_init(|| {
+            let mut out: Vec<Searchable> = dict
+                .lexicon
+                .entries()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, markup)| {
+                    let e = sword::parse_entry(&markup);
+                    // A Strong's number as people write it (`G25`, not `00025`).
+                    let key = match (dict.strongs, key.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<u32>()) {
+                        (Some(greek), Ok(n)) => format!("{}{n}", if greek { 'G' } else { 'H' }),
+                        _ => key.to_uppercase(),
+                    };
+                    let head = format!("{} {} ", e.lemma, e.transliteration).to_lowercase();
+                    let words = format!("{head}{}", e.definition.to_lowercase());
+                    Searchable { definition_at: head.len(), words, entry: LexiconEntry { key, lemma: e.lemma, transliteration: e.transliteration, definition: e.definition } }
+                })
+                .collect();
+            // In number order, so that equally good answers come as the dictionary has them.
+            out.sort_by_key(|s| (s.entry.key.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse::<u32>().unwrap_or(u32::MAX), s.entry.key.clone()));
+            out
+        });
+        let mut hits: Vec<(u32, usize)> = all.iter().enumerate().filter_map(|(i, s)| Some((search_score(&s.words, s.definition_at, &wanted)?, i))).collect();
+        hits.sort_by_key(|&(score, i)| (std::cmp::Reverse(score), i));
+        hits.into_iter().take(limit).map(|(_, i)| all[i].entry.clone()).collect()
     }
 
     fn dictionary_entry(&self, module: &ModuleId, key: &str) -> Option<LexiconEntry> {
@@ -543,6 +618,32 @@ pub fn scan(dir: &Path) -> Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_of_definitions_wants_every_word_and_ranks_whole_early_words_first() {
+        let wanted = search_words("Love, brotherly");
+        assert_eq!(wanted, ["love", "brotherly"]);
+        let gloss = "philadelphia ";
+        let early = format!("{gloss}fraternal affection: brotherly love (kindness)");
+        let late = format!("{gloss}{} brotherly lovely", "x ".repeat(80));
+        let missing = format!("{gloss}brotherly kindness");
+        let (a, b) = (search_score(&early, gloss.len(), &wanted).unwrap(), search_score(&late, gloss.len(), &wanted).unwrap());
+        assert!(a > b, "{a} > {b}");
+        assert_eq!(search_score(&missing, gloss.len(), &wanted), None);
+        // A word is found at the start of a word, not inside one ("glove" does not answer "love").
+        assert_eq!(search_score("glove", 0, &search_words("love")), None);
+    }
+
+    #[test]
+    fn searches_an_installed_strongs_dictionary_by_definition() {
+        let live = LiveBackend::open(&sword::test_roots());
+        let Some(greek) = live.dictionaries().into_iter().find(|d| d.id.0 == "StrongsGreek") else {
+            return eprintln!("skipped: StrongsGreek is not installed");
+        };
+        let found: Vec<String> = live.search_dictionary(&greek.id, "love", 50).into_iter().map(|e| e.key).collect();
+        assert!(found.contains(&"G25".to_string()) && found.contains(&"G26".to_string()), "{found:?}");
+        assert!(live.search_dictionary(&greek.id, "zzqx", 50).is_empty());
+    }
 
     #[test]
     fn serves_chapters_from_an_installed_module() {

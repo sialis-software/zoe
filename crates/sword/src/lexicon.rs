@@ -116,6 +116,53 @@ impl Lexicon {
         data.get(start..start + len).map(<[u8]>::to_vec).ok_or_else(|| bad("entry outside its block"))
     }
 
+    /// Every entry, as its key (lower-cased) and markup: each compressed block read once, so a whole dictionary can be
+    /// gone through (to search its definitions) without reading a block for every entry.
+    pub fn entries(&self) -> io::Result<Vec<(String, String)>> {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim_matches(['\0', '\r', '\n']).to_string();
+        let keys = self.keys()?;
+        let mut out = Vec::with_capacity(keys.len());
+        if !self.compressed {
+            let dat = self.dat()?;
+            for (key, place) in keys {
+                if let Place::Raw { offset, size } = *place
+                    && let Some(raw) = dat.get(offset..offset + size)
+                {
+                    let start = raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |i| i + 1);
+                    out.push((key.clone(), text(&raw[start..])));
+                }
+            }
+        } else {
+            let mut by_block: HashMap<usize, Vec<(&String, usize)>> = HashMap::new();
+            for (key, place) in keys {
+                if let Place::Block { block, entry } = *place {
+                    by_block.entry(block).or_default().push((key, entry));
+                }
+            }
+            let zdx = fs::read(self.file("zdx"))?;
+            let zdt = fs::read(self.file("zdt"))?;
+            for (block, wanted) in by_block {
+                let (offset, size) = (u32_at(&zdx, block * 8)?, u32_at(&zdx, block * 8 + 4)?);
+                let Some(compressed) = zdt.get(offset..offset + size) else { continue };
+                let mut data = Vec::new();
+                if ZlibDecoder::new(compressed).read_to_end(&mut data).is_err() {
+                    continue;
+                }
+                let count = u32_at(&data, 0)?;
+                for (key, entry) in wanted {
+                    if entry >= count {
+                        continue;
+                    }
+                    let (start, len) = (u32_at(&data, 4 + entry * 8)?, u32_at(&data, 8 + entry * 8)?);
+                    if let Some(b) = data.get(start..start + len) {
+                        out.push((key.clone(), text(b)));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Every key, lower-cased (for tests and tools).
     pub fn key_list(&self) -> io::Result<Vec<String>> {
         let mut k: Vec<String> = self.keys()?.keys().cloned().collect();

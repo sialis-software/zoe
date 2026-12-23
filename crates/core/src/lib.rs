@@ -76,6 +76,11 @@ pub trait StudyBackend {
     fn dictionary_entry(&self, module: &ModuleId, key: &str) -> Option<LexiconEntry>;
     /// The dictionary that defines a Strong's number (`G25`), if any does.
     fn strongs_dictionary(&self, key: &str) -> Option<ModuleId>;
+    /// The entries of a dictionary whose definitions (or words) hold every word of `query`, the likeliest first: at
+    /// most `limit`.
+    fn search_dictionary(&self, _module: &ModuleId, _query: &str, _limit: usize) -> Vec<LexiconEntry> {
+        Vec::new()
+    }
     /// The commentaries installed, in the order to offer them.
     fn commentaries(&self) -> Vec<ModuleInfo> {
         Vec::new()

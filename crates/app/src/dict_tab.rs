@@ -58,6 +58,8 @@ pub enum DictMsg {
     Draft(String),
     /// Look up what is typed.
     Go,
+    /// Show one of the entries a search found (by its key).
+    Open(String),
     Back,
     /// Say the entry's word aloud.
     Speak(String),
@@ -74,6 +76,35 @@ pub enum DictMsg {
     LinkHover(Option<(study_core::markdown::LinkTarget, iced::Point)>),
 }
 
+/// The most entries a search of the definitions lists.
+const SEARCH_LIMIT: usize = 200;
+
+/// Markdown as plain words, for a line of a list: links as their text, emphasis marks and line breaks gone.
+fn plain(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut chars = markdown.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // A link's target, after its text: left out.
+            ']' if chars.peek() == Some(&'(') => {
+                for c in chars.by_ref() {
+                    if c == ')' {
+                        break;
+                    }
+                }
+            }
+            '[' | ']' | '*' | '_' | '#' | '`' | '\\' => {}
+            '\n' | '\r' | '\t' => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub struct DictTab {
     pub id: TabId,
     pub module: ModuleId,
@@ -82,6 +113,8 @@ pub struct DictTab {
     pub draft: String,
     /// What the dictionary says for `key`, if it has an entry.
     pub entry: Option<LexiconEntry>,
+    /// With no entry for `key`, the entries whose definitions hold its words, the likeliest first.
+    pub results: Vec<LexiconEntry>,
     /// How far down the entry is scrolled, to put back when the tab is shown again.
     pub scroll: f32,
     /// The entries this tab has shown, as dictionary and key.
@@ -92,7 +125,7 @@ pub struct DictTab {
 
 impl DictTab {
     pub fn new(id: TabId, sh: &Shared, module: ModuleId, key: &str) -> Self {
-        let mut tab = DictTab { id, history: History::new((module.clone(), String::new())), module, key: String::new(), draft: String::new(), entry: None, scroll: 0.0, texts: Default::default() };
+        let mut tab = DictTab { id, history: History::new((module.clone(), String::new())), module, key: String::new(), draft: String::new(), entry: None, results: Vec::new(), scroll: 0.0, texts: Default::default() };
         tab.show(sh, key);
         tab.history = History::new((tab.module.clone(), tab.key.clone()));
         tab
@@ -114,6 +147,16 @@ impl DictTab {
         self.key = key.trim().to_string();
         self.draft = self.key.clone();
         self.entry = (!self.key.is_empty()).then(|| sh.backend.dictionary_entry(&self.module, &self.key)).flatten();
+        // Not an entry's key (a Strong's dictionary's are numbers): what it says is searched for in the definitions.
+        self.results = if self.entry.is_none() && self.is_search() { sh.backend.search_dictionary(&self.module, &self.key, SEARCH_LIMIT) } else { Vec::new() };
+    }
+
+    /// Whether what was asked for is words to search for, not a key: anything but a number (`G25`, `430`).
+    fn is_search(&self) -> bool {
+        let mut chars = self.key.chars().peekable();
+        chars.next_if(|c| c.is_ascii_alphabetic());
+        let number = chars.peek().is_some() && chars.all(|c| c.is_ascii_digit());
+        !self.key.is_empty() && !number
     }
 
     /// Show `key` of `module`.
@@ -189,6 +232,7 @@ impl DictTab {
                 let key = self.draft.clone();
                 self.show(sh, &key);
             }
+            DictMsg::Open(key) => self.show(sh, &key),
         }
     }
 
@@ -269,6 +313,37 @@ impl DictTab {
             .into()
     }
 
+    /// The entries a search found: each its key, word and transliteration, and the start of its definition; a link to it.
+    fn results_view<'a>(&'a self, sh: &Shared) -> Element<'a, DictMsg> {
+        let font = sh.settings.text_font();
+        let count = match self.results.len() {
+            n if n >= SEARCH_LIMIT => format!("The first {n} entries whose definitions have \u{201C}{}\u{201D}", self.key),
+            1 => format!("1 entry whose definition has \u{201C}{}\u{201D}", self.key),
+            n => format!("{n} entries whose definitions have \u{201C}{}\u{201D}", self.key),
+        };
+        let mut list = column![text(count).size(14).style(text::secondary)].spacing(4);
+        for e in &self.results {
+            let mut head = row![text(e.key.clone()).size(12).style(text::secondary).width(52)].spacing(10).align_y(iced::Alignment::End);
+            if !e.lemma.is_empty() {
+                head = head.push(text(plain(&e.lemma)).size(18).font(font));
+            }
+            if !e.transliteration.is_empty() {
+                head = head.push(text(plain(&e.transliteration)).size(14).font(iced::Font { style: iced::font::Style::Italic, ..font }));
+            }
+            let gist: String = {
+                let p = plain(&e.definition);
+                let mut g: String = p.chars().take(160).collect();
+                if p.chars().count() > 160 {
+                    g.push('\u{2026}');
+                }
+                g
+            };
+            let item = column![head, container(text(gist).size(13).font(font).style(text::secondary)).padding(iced::Padding { left: 62.0, ..Default::default() })].spacing(2);
+            list = list.push(button(item).padding([6, 8]).width(Length::Fill).style(button::text).on_press(DictMsg::Open(e.key.clone())));
+        }
+        list.into()
+    }
+
     pub fn view<'a>(&'a self, sh: &'a Shared, searched: Option<&ModuleId>, outer: crate::shared::Outer) -> Element<'a, DictMsg> {
         let choices: Vec<DictChoice> =
             sh.backend.dictionaries().into_iter().map(|d| DictChoice(d.id, d.abbreviation)).collect();
@@ -322,6 +397,11 @@ impl DictTab {
                 entry.into()
             }
             (None, true) => text("Type an entry to look up.").size(14).style(text::secondary).into(),
+            (None, false) if !self.results.is_empty() => self.results_view(sh),
+            (None, false) if self.is_search() => text(format!("No definition in {} has \u{201C}{}\u{201D}.", self.module_name(sh), self.key))
+                .size(15)
+                .style(text::secondary)
+                .into(),
             (None, false) => text(format!("{} has no entry for \u{201C}{}\u{201D}.", self.module_name(sh), self.key))
                 .size(15)
                 .style(text::secondary)
@@ -343,6 +423,11 @@ impl DictTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_definition_in_a_list_is_plain_words() {
+        assert_eq!(plain("*agape*; from [G25](strongs:G25);\n love, i.e. _affection_"), "agape; from G25; love, i.e. affection");
+    }
 
     #[test]
     fn strongs_numbers_in_a_definition_link_to_their_entries_where_there_are_any() {
