@@ -635,6 +635,26 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_names_the_entries_it_refers_to_by_their_words() {
+        let live = LiveBackend::open(&sword::test_roots());
+        let (Some(h), Some(g)) = (live.lexicon_entry("H2510"), live.lexicon_entry("G25")) else {
+            return eprintln!("skipped: the Strong's dictionaries are not installed");
+        };
+        let word = |key: &str| live.lexicon_entry(key).map(|w| w.transliteration);
+        let hebrew = crate::dict_tab::linked_definition(&h.definition, Some(false), word);
+        eprintln!("{hebrew}");
+        assert!(hebrew.contains("[[%H2509|"), "{hebrew}");
+        let greek = crate::dict_tab::linked_definition(&g.definition, Some(true), word);
+        eprintln!("{greek}");
+        assert!(greek.contains("[[%G5368|"), "{greek}");
+        for key in ["G5", "G1123", "H430", "G2316"] {
+            if let Some(e) = live.lexicon_entry(key) {
+                eprintln!("{key}: {}", crate::dict_tab::linked_definition(&e.definition, Some(key.starts_with('G')), word));
+            }
+        }
+    }
+
+    #[test]
     fn searches_an_installed_strongs_dictionary_by_definition() {
         let live = LiveBackend::open(&sword::test_roots());
         let Some(greek) = live.dictionaries().into_iter().find(|d| d.id.0 == "StrongsGreek") else {

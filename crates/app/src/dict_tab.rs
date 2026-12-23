@@ -11,32 +11,70 @@ use md_editor::{Action, Document};
 use std::fmt;
 use study_core::{LexiconEntry, ModuleId};
 
-/// A definition as markdown, with the Strong's numbers in it (`From H215;`) as links to their entries, where
-/// `defined` says there is an entry for the number.
-pub fn linked_definition(text: &str, defined: impl Fn(&str) -> bool) -> String {
+/// A definition as markdown, with the Strong's numbers in it as links to their entries, each named by how its word
+/// is romanized: `From H215;`, and in a Strong's dictionary's own entries the bare numbers they cross-refer by (`the
+/// same as 2509`), read in the entry's testament (`greek`), except within "of Hebrew (or Chaldee) origin (…)" in a
+/// Greek entry, which gives Hebrew numbers. `word` gives the romanization of a number that has an entry (the number
+/// itself, when the entry has none); a number with no entry stays as it is.
+pub fn linked_definition(text: &str, greek: Option<bool>, mut word: impl FnMut(&str) -> Option<String>) -> String {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let at = |i: usize| chars.get(i).map(|&(_, c)| c);
+    let byte = |i: usize| chars.get(i).map_or(text.len(), |&(b, _)| b);
     let mut out = String::with_capacity(text.len());
     let mut plain_from = 0;
+    // For each bracket open, whether it gives a Greek word's Hebrew origin.
+    let mut hebrew_origin: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let (at, c) = chars[i];
-        let starts_word = i == 0 || !chars[i - 1].1.is_alphanumeric();
-        if starts_word && (c == 'G' || c == 'H') {
-            let digits = chars[i + 1..].iter().take_while(|(_, d)| d.is_ascii_digit()).count();
-            let end = i + 1 + digits;
-            let ends_word = chars.get(end).is_none_or(|(_, d)| !d.is_alphanumeric());
-            if (1..=4).contains(&digits) && ends_word {
-                let key = &text[at..chars.get(end).map_or(text.len(), |(e, _)| *e)];
-                if defined(key) {
-                    out.push_str(&crate::bible_tab::markdown_text(&text[plain_from..at]));
-                    out.push_str(&format!("[[%{key}|{key}]]"));
-                    plain_from = at + key.len();
-                }
-                i = end;
-                continue;
+        let (b, c) = chars[i];
+        match c {
+            '(' => {
+                let before = text[..b].trim_end().to_lowercase();
+                let tail = &before[before.len().saturating_sub(40)..];
+                hebrew_origin.push(before.ends_with("origin") && (tail.contains("hebrew") || tail.contains("chaldee")));
             }
+            ')' => {
+                hebrew_origin.pop();
+            }
+            _ => {}
         }
-        i += 1;
+        let starts_word = i == 0 || at(i - 1).is_some_and(|p| !p.is_alphanumeric());
+        if !starts_word {
+            i += 1;
+            continue;
+        }
+        let lettered = matches!(c, 'G' | 'H');
+        let from = if lettered { i + 1 } else { i };
+        let digits = chars[from..].iter().take_while(|(_, d)| d.is_ascii_digit()).count();
+        let end = from + digits;
+        // A number on its own: not a part of a larger one (9,200 or 1.5) or of a word (43b).
+        let ends_word = at(end).is_none_or(|d| !d.is_alphanumeric()) && !(matches!(at(end), Some(',' | '.')) && at(end + 1).is_some_and(|d| d.is_ascii_digit()));
+        let part_of_number = i >= 2 && matches!(at(i - 1), Some(',' | '.')) && at(i - 2).is_some_and(|d| d.is_ascii_digit());
+        // A count after a word, as some dictionaries give how often each rendering is used ("love(76)").
+        let count = i >= 2 && at(i - 1) == Some('(') && at(i - 2).is_some_and(char::is_alphanumeric);
+        let key = if !(1..=4).contains(&digits) || !ends_word || part_of_number {
+            None
+        } else if lettered {
+            Some(text[b..byte(end)].to_string())
+        } else if let Some(g) = greek.filter(|_| !count) {
+            let hebrew = hebrew_origin.last() == Some(&true) || !g;
+            let n: u32 = text[b..byte(end)].parse().unwrap_or(0);
+            (n > 0).then(|| format!("{}{n}", if hebrew { 'H' } else { 'G' }))
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            if let Some(name) = word(&key) {
+                let name: String = name.chars().filter(|c| !matches!(c, '[' | ']' | '|')).collect();
+                let name = if name.trim().is_empty() { key.clone() } else { name.trim().to_string() };
+                out.push_str(&crate::bible_tab::markdown_text(&text[plain_from..b]));
+                out.push_str(&format!("[[%{key}|{name}]]"));
+                plain_from = byte(end);
+            }
+            i = end;
+            continue;
+        }
+        i = end.max(i + 1);
     }
     out.push_str(&crate::bible_tab::markdown_text(&text[plain_from..]));
     out
@@ -121,11 +159,13 @@ pub struct DictTab {
     pub history: History<(ModuleId, String)>,
     /// The pieces of the entry as they are selected, by name, with the markdown each was made from.
     texts: std::cell::RefCell<std::collections::HashMap<String, (String, Document)>>,
+    /// How each Strong's number a definition refers to is romanized (none: no entry), as looked up.
+    words: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
 }
 
 impl DictTab {
     pub fn new(id: TabId, sh: &Shared, module: ModuleId, key: &str) -> Self {
-        let mut tab = DictTab { id, history: History::new((module.clone(), String::new())), module, key: String::new(), draft: String::new(), entry: None, results: Vec::new(), scroll: 0.0, texts: Default::default() };
+        let mut tab = DictTab { id, history: History::new((module.clone(), String::new())), module, key: String::new(), draft: String::new(), entry: None, results: Vec::new(), scroll: 0.0, texts: Default::default(), words: Default::default() };
         tab.show(sh, key);
         tab.history = History::new((tab.module.clone(), tab.key.clone()));
         tab
@@ -313,6 +353,22 @@ impl DictTab {
             .into()
     }
 
+    /// An entry's definition with the other entries it refers to linked, by their romanized words (looked up once each).
+    fn linked(&self, sh: &Shared, e: &LexiconEntry) -> String {
+        let greek = match e.key.chars().next() {
+            Some('G') if sh.backend.strongs_dictionary(&e.key).is_some() => Some(true),
+            Some('H') if sh.backend.strongs_dictionary(&e.key).is_some() => Some(false),
+            _ => None,
+        };
+        let mut words = self.words.borrow_mut();
+        linked_definition(&e.definition, greek, |key| {
+            words
+                .entry(key.to_string())
+                .or_insert_with(|| sh.backend.lexicon_entry(key).map(|w| if w.transliteration.trim().is_empty() { key.to_string() } else { w.transliteration }))
+                .clone()
+        })
+    }
+
     /// The entries a search found: each its key, word and transliteration, and the start of its definition; a link to it.
     fn results_view<'a>(&'a self, sh: &Shared) -> Element<'a, DictMsg> {
         let font = sh.settings.text_font();
@@ -388,7 +444,7 @@ impl DictTab {
                 let mut entry = column![
                     self.selectable(sh, "key", crate::bible_tab::markdown_text(&e.key), 12.0, true),
                     head,
-                    self.selectable(sh, "definition", linked_definition(&e.definition, |key| sh.backend.strongs_dictionary(key).is_some()), 17.0, false),
+                    self.selectable(sh, "definition", self.linked(sh, e), 17.0, false),
                 ]
                 .spacing(10);
                 if let Some(module) = searched {
@@ -431,13 +487,31 @@ mod tests {
 
     #[test]
     fn strongs_numbers_in_a_definition_link_to_their_entries_where_there_are_any() {
-        let defined = |key: &str| key != "H9999";
+        let word = |key: &str| (key != "H9999").then(|| format!("w{key}"));
         assert_eq!(
-            linked_definition("From H215; a {luminary} (see G25, not H9999 or xH5 or H12345).", defined),
-            "From [[%H215|H215]]; a {luminary} (see [[%G25|G25]], not H9999 or xH5 or H12345)."
+            linked_definition("From H215; a {luminary} (see G25, not H9999 or xH5 or H12345).", None, word),
+            "From [[%H215|wH215]]; a {luminary} (see [[%G25|wG25]], not H9999 or xH5 or H12345)."
         );
-        assert_eq!(linked_definition("H1", defined), "[[%H1|H1]]");
-        assert_eq!(linked_definition("No numbers *here*.", defined), "No numbers \\*here\\*.");
-        assert_eq!(linked_definition("", defined), "");
+        assert_eq!(linked_definition("H1", None, word), "[[%H1|wH1]]");
+        assert_eq!(linked_definition("No numbers *here*.", None, word), "No numbers \\*here\\*.");
+        assert_eq!(linked_definition("", None, word), "");
+        // Outside a Strong's dictionary a bare number is only a number.
+        assert_eq!(linked_definition("about 12 miles", None, word), "about 12 miles");
+    }
+
+    #[test]
+    fn a_strongs_entry_links_the_bare_numbers_it_refers_to_by_their_words() {
+        let word = |key: &str| Some(format!("w{key}"));
+        // A Hebrew entry's numbers are Hebrew.
+        assert_eq!(linked_definition("the same as 2509; bare; Chalak", Some(false), word), "the same as [[%H2509|wH2509]]; bare; Chalak");
+        // A Greek entry's are Greek, but those of a Hebrew or Chaldee origin are Hebrew.
+        assert_eq!(
+            linked_definition("from a compound of 473 and 3408; of Chaldee origin (1123 and 7266); sons", Some(true), word),
+            "from a compound of [[%G473|wG473]] and [[%G3408|wG3408]]; of Chaldee origin ([[%H1123|wH1123]] and [[%H7266|wH7266]]); sons"
+        );
+        // Not a part of a larger number, a word's number, or a count of renderings.
+        assert_eq!(linked_definition("9,200 feet, 1.5 ells, (43b), love(76)", Some(true), word), "9,200 feet, 1.5 ells, (43b), love(76)");
+        // A number with no entry stays.
+        assert_eq!(linked_definition("compare 99", Some(true), |_: &str| None), "compare 99");
     }
 }
